@@ -9,7 +9,7 @@ and [BedrockTools](https://github.com/QYCottage/BedrockTools)-style byte-signatu
 It does **not** depend on Flarial itself, nor on LeviLauncher's built-in Zoom.
 
 > **Compatibility**: verified on LeviLauncher 1.5.16 / 1.5.19 / 1.5.22 with
-> Minecraft Bedrock 26.40.5 / 1.26.44.3 (all four byte signatures and the touch-bridge
+> Minecraft Bedrock 26.40.5 / 26.44.3 / 26.45.1 / 26.50 / 26.51.1 / 26.52 / 26.60 (signature matrix re-run 26.62 / 26.66; all required byte signatures and the touch-bridge
 > export resolve to exactly one location). Game hooks are installed on a background
 > thread and never block the launcher's main thread.
 
@@ -223,3 +223,8 @@ This project is licensed under the **MIT License** — see [LICENSE](LICENSE).
 Licenses and origins of bundled third-party components (the preloader stub, the `pl::`
 SDK headers, fmt, nlohmann-json, the Minecraft font, …) are listed in
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+
+## GitHub cloud build
+
+`Build and Release` builds with Android NDK r28c on GitHub Actions and publishes a Release (`.levipack` + source zip + `SHA256SUMS.txt`) on tags matching `BetterZoom*` / `v*`.

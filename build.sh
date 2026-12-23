@@ -165,15 +165,24 @@ LDFLAGS=(
 )
 
 mkdir -p "$OUT"
+VERIFY_WS="$(cd "$ROOT/../.." && pwd)"
+# The shared audit helper has to read THIS tree's Signatures.hpp, not 2.5.x's.
+export SIGAUDIT_BETTERZOOM_DIR="$ROOT"
+echo "==> verifying signatures against the workspace libs"
+for v in 26.66 26.62; do
+    [ -f "$VERIFY_WS/lib/$v/libminecraftpe.so" ] || continue
+    python3 "$VERIFY_WS/_work/sigaudit/verify.py" betterzoom "$VERIFY_WS/lib/$v/libminecraftpe.so"
+done
 echo "==> compiling with $CXX (target $TARGET)"
 $CXX "${CXXFLAGS[@]}" -c "${ROOT}/src/main.cpp"          -o "$OUT/main.o"
 $CXX "${CXXFLAGS[@]}" -c "${ROOT}/src/ZoomConfig.cpp"    -o "$OUT/ZoomConfig.o"
+$CXX "${CXXFLAGS[@]}" -c "${ROOT}/src/Feedback.cpp"      -o "$OUT/Feedback.o"
 $CXX "${CXXFLAGS[@]}" -c "${ROOT}/src/ZoomMod.cpp"       -o "$OUT/ZoomMod.o"
 
 echo "==> linking"
 $CXX "${LDFLAGS[@]}" \
     "${SYSROOT_LIB}/crtbegin_so.o" \
-    "$OUT/main.o" "$OUT/ZoomConfig.o" "$OUT/ZoomMod.o" \
+    "$OUT/main.o" "$OUT/ZoomConfig.o" "$OUT/Feedback.o" "$OUT/ZoomMod.o" \
     -lc++_static -lc++abi -ldl -llog -lm -lc \
     "${RT_LIB}" \
     "${SYSROOT_LIB}/crtend_so.o" \
@@ -183,6 +192,32 @@ $CXX "${LDFLAGS[@]}" \
 # ~7 MB unstripped vs ~0.5 MB stripped). STRIP was resolved at the top.
 if command -v "$STRIP" >/dev/null 2>&1; then
     "$STRIP" --strip-all "$OUT/libbetterzoom.so"
+fi
+
+# --- self-check: the three failure modes that shipped broken mods before ------
+# 1) export surface must be exactly PLGetModRegistration (no symbol clashes with
+#    other mods), 2) libpreloader.so must be in NEEDED, 3) no undefined own
+#    symbol (_ZN2lm...) - that one makes the launcher reject the whole mod.
+if command -v readelf >/dev/null 2>&1; then
+    echo "==> self-check"
+    EXPORTED="$(readelf --dyn-syms -W "$OUT/libbetterzoom.so" \
+        | awk 'NR>3 && $7 != "UND" {print $8}' | sort -u | tr '\n' ' ')"
+    if [ "$EXPORTED" != "PLGetModRegistration " ]; then
+        echo "error: export surface changed: [$EXPORTED]" >&2
+        exit 1
+    fi
+    if ! readelf -dW "$OUT/libbetterzoom.so" | grep -q 'Shared library: \[libpreloader.so\]'; then
+        echo "error: NEEDED is missing libpreloader.so" >&2
+        exit 1
+    fi
+    UNDEF_OWN="$(readelf --dyn-syms -W "$OUT/libbetterzoom.so" \
+        | awk '$7 == "UND" {print $8}' | grep -c '^_ZN2lm' || true)"
+    if [ "${UNDEF_OWN:-0}" != "0" ]; then
+        echo "error: $UNDEF_OWN undefined own symbol(s) (_ZN2lm...) - the launcher" >&2
+        echo "       will refuse to load this .so" >&2
+        exit 1
+    fi
+    echo "    exports: PLGetModRegistration | NEEDED: ok | own symbols: resolved"
 fi
 
 echo "==> done: $OUT/libbetterzoom.so"

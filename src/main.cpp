@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 Jeno081209
+
 /**
  * @file main.cpp
  * @brief FlarialZoom - Flarial-style zoom mod for LeviLauncher.

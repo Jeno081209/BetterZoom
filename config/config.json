@@ -1,6 +1,8 @@
 {
   "zoomMode": 0,
   "defaultZoomLevel": 10,
+  "extendedZoom": false,
+  "extendedZoomLevel": 500,
   "useScroll": true,
   "buttonBgSize": 200,
   "buttonIconSize": 150,
@@ -25,5 +27,14 @@
   "hideHand": true,
   "hideHud": false,
   "disableAnimation": false,
-  "showZoomButton": true
+  "showZoomButton": true,
+  "zoomSound": true,
+  "zoomSoundVolume": 0.8,
+  "slideHaptics": true,
+  "hapticStepPercent": 10,
+  "hapticDurationMs": 25,
+  "hapticAmplitude": 110,
+  "hapticEffect": 3,
+  "snapZoom": false,
+  "snapStrength": 45
 }

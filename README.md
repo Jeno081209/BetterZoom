@@ -8,8 +8,8 @@
 [BedrockTools](https://github.com/QYCottage/BedrockTools) 风格的字节签名钩子实现，
 不依赖 Flarial 本体、不依赖 LeviLauncher 内置 Zoom。
 
-> **兼容性（v2.4.1）**：Minecraft Bedrock **26.40 / 26.44.3 / 26.45.1 / 26.50**
-> 四个版本上，全部必需签名均已验证**唯一命中**；触摸桥 `GameActivityMotionEvent_fromJava`
+> **兼容性（v2.6.0）**：Minecraft Bedrock **26.40.5 / 26.44.3 / 26.45.1 / 26.50 / 26.51.1 / 26.52 / 26.60**
+> （签名矩阵已复跑 26.62 / 26.66），全部必需签名均已验证**唯一命中**；触摸桥 `GameActivityMotionEvent_fromJava`
 > 导出符号在 26.50 上依然存在（同尺寸 888 字节）。
 > 钩子在后台线程安装，不会阻塞启动器主线程。
 
@@ -25,6 +25,14 @@
 | 只有点击切换一种方式 | **Hold（按住）/ Toggle（点击）** 两种模式，设置面板即时切换 |
 | 无参数面板 | 完整设置面板（= Flarial Zoom 设置项） |
 | 无倍率指示 | 缩放时按钮上 / 屏幕下方显示当前倍率 `x2.3` |
+
+## 2.6.0 新功能
+
+- **扩展倍率**：手动开启后支持最高 **10000x**，并增加扩展起始倍率与乘法滑动。
+- **触摸穿透修复**：按下缩放按钮不再触发长按破坏方块。
+- **反馈增强**：缩放音效、按档位触觉反馈与稳定连续滑动。
+
+完整记录见 [`CHANGELOG.md`](CHANGELOG.md)。
 
 ## 安装
 
@@ -246,3 +254,12 @@ python3 scripts/package_levipack.py --root .       # 产出 BetterZoom.levipack
 
 第三方组件（preloader 桩库、`pl::` SDK 头文件、fmt、nlohmann-json、Minecraft 字体等）
 各自的许可证与来源见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+
+## GitHub cloud build
+
+`Build and Release` builds with Android NDK r28c on GitHub Actions and publishes a Release (`.levipack` + source zip + `SHA256SUMS.txt`) on tags matching `BetterZoom*` / `v*`.
+
+## 维护说明
+
+当前发布版本为 2.6.0；`src/` 为完整源码，`build.sh` 只编译不打包，`scripts/package_levipack.py` 生成 `.levipack`。GitHub Actions 会在 tag 上执行编译、打包和 Release。

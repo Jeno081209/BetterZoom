@@ -2,11 +2,13 @@
   "type": "preload-native",
   "name": "BetterZoom",
   "author": "Jeno081209",
-  "description": "Flarial-style zoom for LeviLauncher: hold the on-screen button to zoom and slide up/down to adjust the level (or tap to toggle), smooth ease-out animation, low sensitivity, hidden hand, cinematic camera. Signature-verified on Minecraft 26.40 - 26.51.",
-  "version": "2.4.1",
+  "description": "Flarial-style zoom for LeviLauncher: hold the on-screen button to zoom and slide up/down to adjust the level (or tap to toggle), smooth ease-out animation, low sensitivity, hidden hand, cinematic camera, zoom-in sound, and ratchet-style haptics that tick once per magnification step, with a pick of the system's own preset waveforms (all tunable). Optional extended range up to 10000x (manual switch). Signature-verified on Minecraft 26.40 - 26.66.",
+  "version": "2.6.0",
   "entry": "libbetterzoom.so",
   "icon": "icon.png",
   "minecraft_versions": [
+    "1.26.66.*",
+    "26.66.*",
     "1.26.4*",
     "26.4*",
     "1.26.40.*",
@@ -20,7 +22,11 @@
     "1.26.51.*",
     "26.51.*",
     "1.26.5*",
-    "26.5*"
+    "26.5*",
+    "1.26.60.*",
+    "26.60.*",
+    "1.26.6*",
+    "26.6*"
   ],
   "overwrite_files": [],
   "overwrite_folders": []

@@ -11,3 +11,9 @@ work/
 
 # Editor / OS
 .DS_Store
+
+# CI workspace and release staging
+.ci-ws/
+.ci-ndk-sysroot/
+release/
+ci/ndk-env.sh

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Jeno081209
+
 #!/usr/bin/env python3
 """
 Packages the built mod into BetterZoom.levipack.
@@ -33,6 +36,7 @@ def main() -> int:
     config_json = root / "config" / "config.json"
     config_schema = root / "config" / "config.schema.json"
     font = root / "resources" / "minecraft.ttf"
+    zoom_sound = root / "resources" / "spyglass_zoom_in.wav"
 
     # Custom button icon: ship every image in the config folder so users can
     # replace the zoom button icon by swapping config/button_icon.png.
@@ -43,7 +47,8 @@ def main() -> int:
             if f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".svg"):
                 extra_images.append(f)
 
-    for p in (lib, manifest, icon, config_json, config_schema, font):
+    for p in (lib, manifest, icon, config_json, config_schema, font,
+              zoom_sound):
         if not p.is_file():
             raise SystemExit(f"missing file: {p}")
 
@@ -62,6 +67,7 @@ def main() -> int:
             f"{mod_id}/config/config.schema.json": config_schema,
             **{f"{mod_id}/config/{f.name}": f for f in extra_images},
             f"{mod_id}/resources/minecraft.ttf": font,
+            f"{mod_id}/resources/spyglass_zoom_in.wav": zoom_sound,
         }
         for name, path in entries.items():
             z.write(path, name)

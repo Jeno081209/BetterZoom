@@ -12,7 +12,9 @@
     "buttonIconOpacity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
     "buttonBgOpacity": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
     "keybind": { "type": "string" },
-    "defaultZoomLevel": { "type": "number", "minimum": 1, "maximum": 80 },
+    "defaultZoomLevel": { "type": "number", "minimum": 1, "maximum": 10000, "description": "activation level; capped to 80 unless extendedZoom is on" },
+    "extendedZoom": { "type": "boolean", "description": "unlock 80x..10000x" },
+    "extendedZoomLevel": { "type": "number", "minimum": 1, "maximum": 10000 },
     "useScroll": { "type": "boolean" },
     "zoomSensitivity": { "type": "number", "minimum": 1, "maximum": 30 },
     "disableAnimation": { "type": "boolean" },
@@ -29,6 +31,15 @@
     "cinematicBarHeight": { "type": "number", "minimum": 0.05, "maximum": 0.5 },
     "cinematicBarColor": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
     "showZoomLevel": { "type": "boolean" },
-    "hideHud": { "type": "boolean" }
+    "hideHud": { "type": "boolean" },
+    "zoomSound": { "type": "boolean" },
+    "zoomSoundVolume": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+    "slideHaptics": { "type": "boolean" },
+    "snapZoom": { "type": "boolean" },
+    "snapStrength": { "type": "integer", "minimum": 0, "maximum": 100 },
+    "hapticStepPercent": { "type": "number", "minimum": 1, "maximum": 50 },
+    "hapticDurationMs": { "type": "integer", "minimum": 1, "maximum": 500 },
+    "hapticAmplitude": { "type": "integer", "minimum": 1, "maximum": 255 },
+    "hapticEffect": { "type": "integer", "minimum": 0, "maximum": 7 },
   }
 }

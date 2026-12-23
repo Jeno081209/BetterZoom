@@ -1,13 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 Jeno081209
+
 #pragma once
 
 /**
  * @file Signatures.hpp
- * @brief Byte signatures for Minecraft Bedrock arm64-v8a, 26.40 - 26.50.
+ * @brief Byte signatures for Minecraft Bedrock arm64-v8a, 26.40 - 26.60.
  *
- * Every pattern below was verified UNIQUE (exactly one match) against all four
- * of these builds with tools/verify_signatures.py:
+ * Every pattern below was verified UNIQUE (exactly one match) against all seven
+ * of these builds with tools/verify_matrix.py (see docs/07-verification-matrix.md):
  *
- *     26.40.x      26.44.3      26.45.1      26.50.x
+ *     26.40.5   26.44.3   26.45.1   26.50   26.51.1   26.52   26.60
+ *
+ * 26.52 and 26.60 needed NO pattern change: the four target functions kept
+ * byte-identical bodies and only relocated (verified 2026-10-29):
+ *
+ *            26.51.1      26.52       26.60
+ *   getFov   0xb2a5908    0xb2a59e4   0xb7c8b9c
+ *   turnΔ    0xaac9704    0xaac9774   0xaf5fd50
+ *   hideHand 0xac09c2c    0xac09d08   0xb09200c
+ *   hideHud  0xac09bbc    0xac09c98   0xb091f9c   (option45 stub, anchor −0x70 holds)
  *
  *  - GetFov                    LevelRendererPlayer::getFov  float(void*, float, int)
  *  - LocalPlayerApplyTurnDelta LocalPlayer::applyTurnDelta  void(void*, Vec2*)

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 Jeno081209
+
 #include "ZoomConfig.hpp"
 
 #include <cstdio>
@@ -70,6 +73,9 @@ bool zoomConfigFromJson(ZoomConfig &cfg, const std::string &jsonText) {
         if (j.contains("defaultZoomFov")) {
             s.defaultZoomLevel = 5.0f; // ignore legacy value
         }
+        s.extendedZoom = getBool(j, "extendedZoom", s.extendedZoom);
+        s.extendedZoomLevel =
+            getFloat(j, "extendedZoomLevel", s.extendedZoomLevel);
         s.useScroll = getBool(j, "useScroll", s.useScroll);
         s.sensitivity = getFloat(j, "zoomSensitivity", s.sensitivity);
         s.disableAnim = getBool(j, "disableAnimation", s.disableAnim);
@@ -100,6 +106,48 @@ bool zoomConfigFromJson(ZoomConfig &cfg, const std::string &jsonText) {
         }
         s.showZoomLevel = getBool(j, "showZoomLevel", s.showZoomLevel);
         s.hideHud = getBool(j, "hideHud", s.hideHud);
+        s.soundOn = getBool(j, "zoomSound", s.soundOn);
+        s.soundVolume = getFloat(j, "zoomSoundVolume", s.soundVolume);
+        s.slideHaptics = getBool(j, "slideHaptics", s.slideHaptics);
+        s.snapZoom = getBool(j, "snapZoom", s.snapZoom);
+        s.snapStrength = getInt(j, "snapStrength", s.snapStrength);
+        s.hapticStepPercent =
+            getFloat(j, "hapticStepPercent", s.hapticStepPercent);
+        s.hapticDurationMs = getInt(j, "hapticDurationMs", s.hapticDurationMs);
+        s.hapticAmplitude = getInt(j, "hapticAmplitude", s.hapticAmplitude);
+        // Migration: older builds used hapticEffect 1..5 for presets plus a
+        // separate hapticCustom toggle; 0..2 are now the custom strengths.
+        const int rawEffect = getInt(j, "hapticEffect", s.hapticEffect);
+        const bool legacyCustom = getBool(j, "hapticCustom", false);
+        if (legacyCustom) {
+            s.hapticEffect = 1; // medium
+        } else if (rawEffect >= 3 && rawEffect <= 7) {
+            s.hapticEffect = rawEffect;
+        } else if (rawEffect >= 1 && rawEffect <= 5) {
+            s.hapticEffect = rawEffect + 2; // Tick..Heavy were 1..5
+        } else if (rawEffect >= 0 && rawEffect <= 2) {
+            s.hapticEffect = rawEffect;
+        }
+        // Clamp here as well: the JSON is user-editable and a bogus value must
+        // never reach the vibrator (amplitude 0/negative throws on some ROMs).
+        if (!(s.soundVolume >= 0.0f)) s.soundVolume = 0.0f;
+        if (s.soundVolume > 1.0f) s.soundVolume = 1.0f;
+        // Zoom levels: 10000 is the extended ceiling; the runtime clamps to 80
+        // again while the extended unlock is off.
+        if (!(s.defaultZoomLevel >= 1.0f)) s.defaultZoomLevel = 1.0f;
+        if (s.defaultZoomLevel > 10000.0f) s.defaultZoomLevel = 10000.0f;
+        if (!(s.extendedZoomLevel >= 1.0f)) s.extendedZoomLevel = 1.0f;
+        if (s.extendedZoomLevel > 10000.0f) s.extendedZoomLevel = 10000.0f;
+        if (!(s.hapticStepPercent >= 1.0f)) s.hapticStepPercent = 1.0f;
+        if (s.hapticStepPercent > 50.0f) s.hapticStepPercent = 50.0f;
+        if (s.hapticDurationMs < 1) s.hapticDurationMs = 1;
+        if (s.hapticDurationMs > 500) s.hapticDurationMs = 500;
+        if (s.hapticAmplitude < 1) s.hapticAmplitude = 1;
+        if (s.hapticAmplitude > 255) s.hapticAmplitude = 255;
+        if (s.snapStrength < 0) s.snapStrength = 0;
+        if (s.snapStrength > 100) s.snapStrength = 100;
+        if (s.hapticEffect < 0) s.hapticEffect = 0;
+        if (s.hapticEffect > 7) s.hapticEffect = 7;
         return true;
     }
 }
@@ -119,6 +167,8 @@ std::string zoomConfigToJson(const ZoomConfig &cfg) {
     putString(j, "keybind", cfg.keybind);
 
     putFloat(j, "defaultZoomLevel", s.defaultZoomLevel);
+    putBool(j, "extendedZoom", s.extendedZoom);
+    putFloat(j, "extendedZoomLevel", s.extendedZoomLevel);
     putBool(j, "useScroll", s.useScroll);
     putFloat(j, "zoomSensitivity", s.sensitivity);
     putBool(j, "disableAnimation", s.disableAnim);
@@ -139,6 +189,16 @@ std::string zoomConfigToJson(const ZoomConfig &cfg) {
     putString(j, "cinematicBarColor", hex);
     putBool(j, "showZoomLevel", s.showZoomLevel);
     putBool(j, "hideHud", s.hideHud);
+
+    putBool(j, "zoomSound", s.soundOn);
+    putFloat(j, "zoomSoundVolume", s.soundVolume);
+    putBool(j, "slideHaptics", s.slideHaptics);
+    putBool(j, "snapZoom", s.snapZoom);
+    putInt(j, "snapStrength", s.snapStrength);
+    putFloat(j, "hapticStepPercent", s.hapticStepPercent);
+    putInt(j, "hapticDurationMs", s.hapticDurationMs);
+    putInt(j, "hapticAmplitude", s.hapticAmplitude);
+    putInt(j, "hapticEffect", s.hapticEffect);
 
     return j.dump(2);
 }

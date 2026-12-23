@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 Jeno081209
+
 // Formatting library for C++ - color support
 //
 // Copyright (c) 2018 - present, Victor Zverovich and fmt contributors

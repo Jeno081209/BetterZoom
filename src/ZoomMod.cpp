@@ -1,10 +1,16 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 Jeno081209
+
 #include "ZoomMod.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
+#include <iterator>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -16,6 +22,7 @@
 #include <pl/memory/Signature.hpp>
 
 #include "Signatures.hpp"
+#include "Feedback.hpp"
 
 namespace betterzoom {
 
@@ -34,6 +41,14 @@ constexpr int ACTION_POINTER_UP = 6;
 
 constexpr long long kTapTimeoutMs = 500;
 constexpr float kDragSlop = 24.0f; // px: button-finger drag vs tap
+
+// Magnification ceiling. 80x is the shipped ladder; 10000x only exists while
+// the "Extended Zoom" switch is on (a deliberate manual unlock).
+constexpr float kNormalMaxZoom = 80.0f;
+constexpr float kExtendedMaxZoom = 10000.0f;
+// Absolute FOV floor. Never exactly 0: the world projection divides by
+// tan(fov/2), and 10000x of a 70 deg base is 0.007 deg.
+constexpr float kMinFov = 0.0005f;
 
 // ---------------------------------------------------------------------------
 // Language-adaptive strings (the launcher's locale decides zh vs en).
@@ -56,6 +71,19 @@ constexpr uint32_t kGaXOffset = 8;
 constexpr uint32_t kGaYOffset = 12;
 constexpr uint32_t kGaRawXOffset = 200;
 constexpr uint32_t kGaRawYOffset = 204;
+
+// Makes a pointer slot unusable without invalidating its id: the position and
+// the tool type are garbage, so a consumer that reads the slot either raycasts
+// far outside the world or drops the pointer by tool type. The id is left as
+// it was because a consumer may use it as an index into its own arrays.
+void poisonTouchSlot(unsigned char *slot) {
+    constexpr float kFar = -1.0e6f;
+    *reinterpret_cast<int32_t *>(slot + 4) = 0;          // toolType = unknown
+    *reinterpret_cast<float *>(slot + kGaXOffset) = kFar;   // axisValues[0]
+    *reinterpret_cast<float *>(slot + kGaYOffset) = kFar;   // axisValues[1]
+    *reinterpret_cast<float *>(slot + kGaRawXOffset) = kFar;
+    *reinterpret_cast<float *>(slot + kGaRawYOffset) = kFar;
+}
 
 float (*g_getFovOrig)(void *, float, int) = nullptr;
 void (*g_applyTurnDeltaOrig)(void *, void *) = nullptr;
@@ -168,6 +196,7 @@ bool ZoomMod::enable(ll::mod::ModContext &context) {
     m_modEnabled.store(true, std::memory_order_relaxed);
     m_zoomOn.store(false, std::memory_order_relaxed);
     m_animFinished.store(true, std::memory_order_relaxed);
+    resetTouchState();
     m_showZoomButton.store(m_cfg.showZoomButton, std::memory_order_relaxed);
     m_buttonBgSize.store(m_cfg.buttonBgSize, std::memory_order_relaxed);
     m_buttonIconSize.store(m_cfg.buttonIconSize, std::memory_order_relaxed);
@@ -192,6 +221,15 @@ bool ZoomMod::enable(ll::mod::ModContext &context) {
     if (!touchRegistered) {
         touchRegistered = true;
         pl::input::registerTouchCallback(&ZoomMod::touchCallbackFn);
+    }
+
+    // Sound + haptics (JNI). The game Activity usually does not exist yet when
+    // enable() runs, so this only primes the state; the first press retries.
+    if (m_self) {
+        feedback::init(m_javaVm, m_self->getResourceDir().string());
+        const feedback::Status fb = feedback::prepare();
+        m_self->getLogger().info("Feedback available: sound={} haptics={}",
+                                 fb.sound, fb.haptics);
     }
 
     registerModMenu();
@@ -227,8 +265,10 @@ bool ZoomMod::disable(ll::mod::ModContext &context) {
     (void)context;
     m_modEnabled.store(false, std::memory_order_relaxed);
     setZoomActive(false);
+    resetTouchState();
     clearOverlay();
     unregisterModMenu();
+    feedback::shutdown();
     return true;
 }
 
@@ -236,6 +276,8 @@ bool ZoomMod::unload(ll::mod::ModContext &context) {
     (void)context;
     m_modEnabled.store(false, std::memory_order_relaxed);
     setZoomActive(false);
+    resetTouchState();
+    m_touchBridgeActive.store(false, std::memory_order_relaxed);
     clearOverlay();
     unregisterModMenu();
     m_fovHook.reset();
@@ -246,6 +288,7 @@ bool ZoomMod::unload(ll::mod::ModContext &context) {
     m_fromJavaHook.reset();
     m_hooksInstalled = false;
     m_hooksScheduled.store(false, std::memory_order_relaxed);
+    feedback::shutdown();
     return true;
 }
 
@@ -448,6 +491,15 @@ void ZoomMod::resolveAndInstallHooks() {
             reinterpret_cast<void *>(fromJava),
             reinterpret_cast<void *>(&ZoomMod::fromJavaHookFn),
             reinterpret_cast<void **>(&g_fromJavaOrig));
+        // The touch callback uses this to decide whether a two-finger MOVE can
+        // be handed to the game (strip active) or has to be swallowed.
+        m_touchBridgeActive.store(m_fromJavaHook.installed(),
+                                  std::memory_order_relaxed);
+        if (!m_fromJavaHook.installed() && m_self) {
+            m_self->getLogger().error(
+                "touch strip bridge not installed: the zoom button finger "
+                "will reach the game (touch-control long-press mining)");
+        }
     } else if (m_self) {
         m_self->getLogger().error(
             "Signature not found: GameActivityMotionEvent_fromJava");
@@ -511,7 +563,8 @@ void ZoomMod::handleScrollFromGameEvent(void *outEvent) {
         const float base = m_baseFov.load(std::memory_order_relaxed);
         float level = m_zoomLevel.load(std::memory_order_relaxed);
         level = std::clamp(
-            level * (1.0f + scroll * s.sensitivity * 0.02f), 1.0f, 80.0f);
+            level * (1.0f + scroll * s.sensitivity * 0.02f), 1.0f,
+            maxZoomLevel());
         setZoomFov(base / level);
     }
 
@@ -535,53 +588,108 @@ void ZoomMod::stripButtonFingerFromGameEvent(void *outEvent) {
     uint32_t count = *reinterpret_cast<uint32_t *>(raw + kGaCountOffset);
     if (count == 0 || count > 8) return;
 
-    // Iterate all slots. For the zoom button finger(s): track their screen-Y
-    // across calls to compute the slide delta (this hook sees ALL pointers, so
-    // the button finger's slide is visible here even when it is not pointer
-    // index 0) and adjust the zoom level; then remove the slot so the game's
-    // camera-look uses a real screen finger. Matching is by pointer identity.
+    // Remove the button finger(s) from the pointer list so the game's camera
+    // look only ever sees a real screen finger. The slide itself is handled in
+    // the touch callback (per-pointer events from the launcher), so nothing
+    // here depends on the slot layout beyond count/id.
+    //
+    // The removed slot is then POISONED. `count` alone is not enough: the game
+    // receives this struct through its own onTouchEventNative -> fromJava ->
+    // onTouchEvent(GameActivityMotionEvent*) chain, and the struct is a single
+    // reused static buffer. A consumer that indexes pointer[0] for a DOWN
+    // without checking pointerCount kept seeing the button finger (previous
+    // slot contents) and started its "hold to break" timer - that is the mine.
+    // Moving the slot far outside the screen makes such a read harmless while
+    // keeping the id (an id of -1 could index out of bounds in the consumer).
     for (uint32_t i = 0; i < count; ++i) {
         unsigned char *slot = raw + kGaSlotBase + i * kGaSlotStride;
         const int32_t id = *reinterpret_cast<int32_t *>(slot);
         const bool isButtonFinger =
             id >= 0 && id < static_cast<int32_t>(m_stripPointerIds.size()) &&
             m_stripPointerIds[static_cast<size_t>(id)];
-        if (isButtonFinger) {
-            const size_t si = static_cast<size_t>(id);
-            // Read Y (raw screen Y, or the axisValues[1] fallback).
-            float y = *reinterpret_cast<float *>(slot + kGaRawYOffset);
-            const float axY = *reinterpret_cast<float *>(slot + kGaYOffset);
-            if (!(y > -1.0e6f && y < 1.0e6f)) y = axY;
+        if (!isButtonFinger) continue;
 
-            if (y > -1.0e6f && y < 1.0e6f) {
-                // Drag detection (for the toggle tap-vs-drag distinction).
-                if (!std::isnan(m_buttonDownY[si]) &&
-                    std::fabs(y - m_buttonDownY[si]) > kDragSlop) {
-                    m_buttonDraggedFlags[si] = true;
-                }
-                // Slide-to-adjust (only while zoomed).
-                if (m_zoomOn.load(std::memory_order_relaxed) &&
-                    settings().useScroll) {
-                    if (!std::isnan(m_buttonLastY[si])) {
-                        const float dy = y - m_buttonLastY[si];
-                        // Swipe up (dy<0) = zoom in (smaller FOV), down = out.
-                        adjustZoomByFov(dy *
-                                        settings().sensitivity * 0.02f);
-                    }
-                    m_buttonLastY[si] = y;
-                }
+        const uint32_t remaining = count - i - 1;
+        if (remaining > 0) {
+            std::memmove(slot, slot + kGaSlotStride,
+                         remaining * kGaSlotStride);
+        }
+        poisonTouchSlot(raw + kGaSlotBase + (count - 1) * kGaSlotStride);
+        *reinterpret_cast<uint32_t *>(raw + kGaCountOffset) = count - 1;
+        --count;
+        --i; // re-check the same index (next slot shifted into place)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zoom adjust from the button finger. Runs on the UI thread, driven by the
+// launcher's per-pointer touch callback, so it works even if the game-touch
+// bridge is missing.
+// ---------------------------------------------------------------------------
+
+void ZoomMod::adjustZoomByDrag(float dy) {
+    const ZoomSettings s = settings();
+    if (!(dy == dy) || dy == 0.0f) return;      // NaN guard
+    if (!m_zoomOn.load(std::memory_order_relaxed) || !s.useScroll) return;
+
+    const float before = m_zoomLevel.load(std::memory_order_relaxed);
+    const bool hapticsOn = s.slideHaptics;
+
+    if (s.snapZoom) {
+        // Accumulate the raw travel first: a slow drag sends many sub-detent
+        // deltas, and snapping each one in isolation is what made low zoom
+        // feel stuck.
+        float want = before;
+        if (s.extendedZoom) {
+            // Log-space accumulation: the whole 80x..10000x range lives in the
+            // last few thousandths of a degree of FOV space.
+            if (!(m_dragLevel > 0.0f)) m_dragLevel = before;
+            m_dragLevel =
+                std::clamp(m_dragLevel * std::exp(-dy * s.sensitivity * 0.002f),
+                           1.0f, maxZoomLevel());
+            want = snapLevel(m_dragLevel);
+        } else {
+            const float base = m_baseFov.load(std::memory_order_relaxed);
+            if (!(m_dragFov > 0.0f)) m_dragFov = m_zoomFov.load();
+            m_dragFov = clampZoomFov(
+                m_dragFov + dy * s.sensitivity * 0.02f);
+            if (base > 0.1f) {
+                want = std::clamp(base / m_dragFov, 1.0f, maxZoomLevel());
             }
         }
-        if (isButtonFinger) {
-            // Remove this slot: shift the remaining entries down.
-            const uint32_t remaining = count - i - 1;
-            if (remaining > 0) {
-                std::memmove(slot, slot + kGaSlotStride,
-                             remaining * kGaSlotStride);
-            }
-            *reinterpret_cast<uint32_t *>(raw + kGaCountOffset) = count - 1;
-            --count;
-            --i; // re-check the same index (next slot shifted into place)
+        // Haptics follow the DETENT INDEX, not the (blended) displayed level,
+        // so a soft snap does not turn into a pulse per touch event.
+        const int idx = snapIndex(want);
+        if (idx != m_snapIndex) {
+            if (hapticsOn) feedback::tickSlideHaptics(makeHapticPulse(want));
+            m_snapIndex = idx;
+        }
+        setZoomLevel(want);
+        return;
+    }
+
+    if (s.extendedZoom) {
+        // Multiplicative: 50 px at the default sensitivity is about 2.7x, in
+        // either direction, at every level. Swipe up (dy<0) zooms in.
+        setZoomLevel(std::clamp(before * std::exp(-dy * s.sensitivity * 0.002f),
+                                1.0f, maxZoomLevel()));
+    } else {
+        // Swipe up (dy<0) = zoom in (smaller FOV), down = out.
+        adjustZoomByFov(dy * s.sensitivity * 0.02f);
+    }
+
+    const float after = m_zoomLevel.load(std::memory_order_relaxed);
+    // Haptics are driven by the MAGNIFICATION CHANGE, not by a timer: one
+    // pulse per configured relative step (10% = every 1.1x), so the same finger
+    // travel crosses more steps the further you zoom in.
+    if (hapticsOn && after != before && before > 0.0f && after > 0.0f) {
+        const float step = std::log1p(s.hapticStepPercent / 100.0f);
+        m_hapticAccum += std::fabs(std::log(after / before));
+        if (step > 0.0f && m_hapticAccum >= step) {
+            // Drop stale remainder: after a fast flick one pulse is honest
+            // feedback.
+            m_hapticAccum = 0.0f;
+            feedback::tickSlideHaptics(makeHapticPulse(after));
         }
     }
 }
@@ -600,6 +708,64 @@ float ZoomMod::easeAlpha() {
     // framerate-independent with the frame time.
     return 1.0f -
            std::exp(-dt * std::max(0.02f, settings().animSpeed) * 60.0f);
+}
+
+feedback::HapticPulse ZoomMod::makeHapticPulse(float /*level*/) const {
+    const ZoomSettings &set = settings();
+    feedback::HapticPulse hp;
+    hp.amplitude = set.hapticAmplitude;
+    hp.durationMs = set.hapticDurationMs;
+    hp.predefined = -1;
+    // 0..2 = custom (light/medium/heavy), 3..7 = OEM presets.
+    // VibrationEffect constants: CLICK=0, DOUBLE_CLICK=1, TICK=2, THUD=3,
+    // POP=4, HEAVY_CLICK=5.
+    switch (set.hapticEffect) {
+        case 0: hp.durationMs = 10; break;
+        case 1: hp.durationMs = 25; break;
+        case 2: hp.durationMs = 55; break;
+        case 3: hp.predefined = 2; break;  // Tick
+        case 4: hp.predefined = 0; break;  // Click
+        case 5: hp.predefined = 3; break;  // Thud
+        case 6: hp.predefined = 4; break;  // Pop
+        case 7: hp.predefined = 5; break;  // Heavy Click
+        default: hp.predefined = 2; break;
+    }
+    return hp;
+}
+
+void ZoomMod::hapticTickForFovChange(float ratio) {
+    if (!settings().slideHaptics) return;
+    if (!(ratio > 0.0f)) return;
+    // Only ratchet during a zoom transition. Without this the game's own FOV
+    // changes (sprint, swimming, item use) would fire haptics while idle.
+    if (nowMs() > m_animTickUntilMs) return;
+    // While a finger is on the button the slide path owns the haptics; the
+    // animation follows the finger and would otherwise double the tick rate.
+    for (const bool pressed : m_stripPointerIds) {
+        if (pressed) return;
+    }
+    if (!(m_fovHapticLevel > 0.0f)) {
+        m_fovHapticLevel = ratio;
+        return;
+    }
+    const float step = std::log1p(settings().hapticStepPercent / 100.0f);
+    if (!(step > 0.0f)) return;
+    m_fovHapticAccum += std::fabs(std::log(ratio / m_fovHapticLevel));
+    m_fovHapticLevel = ratio;
+    if (m_fovHapticAccum >= step) {
+        m_fovHapticAccum = 0.0f;
+    m_fovHapticLevel = 0.0f;
+    m_snapIndex = -1;
+    m_animTickUntilMs = nowMs() + 700; // longer than any easing run
+    {
+        // Start from the TARGET, not the camera: the animation has not moved
+        // yet on activation, so currentFov still equals the base FOV and the
+        // first drag event would snap the saved level straight back to 1x.
+        m_dragFov = clampZoomFov(m_zoomFov.load(std::memory_order_relaxed));
+        m_dragLevel = m_zoomLevel.load(std::memory_order_relaxed);
+    }
+        feedback::tickSlideHaptics(makeHapticPulse(ratio));
+    }
 }
 
 float ZoomMod::fovHook(float originalFov, int enableVariableFOV) {
@@ -632,6 +798,13 @@ float ZoomMod::fovHook(float originalFov, int enableVariableFOV) {
         }
         m_currentFov.store(current, std::memory_order_relaxed);
         if (isGui || isHand) return originalFov;
+        // The engage animation itself ratchets too, so pressing zoom gives
+        // feedback even without dragging.
+        if (target > 0.1f && current > 0.1f) {
+            // current/target is invariant to the game's own FOV scaling, so a
+            // sprint during the engage animation does not fabricate ticks.
+            hapticTickForFovChange(current / target);
+        }
         updateIndicator();
         return current;
     }
@@ -657,6 +830,9 @@ float ZoomMod::fovHook(float originalFov, int enableVariableFOV) {
             m_animFinished.store(true, std::memory_order_relaxed);
         }
         m_currentFov.store(current, std::memory_order_relaxed);
+        if (originalFov > 0.1f && current > 0.1f) {
+            hapticTickForFovChange(current / originalFov);
+        }
         updateIndicator();
         return current;
     }
@@ -673,12 +849,23 @@ void ZoomMod::applyTurnDelta(float &dx, float &dy) {
     if (s.lowSensitivity) {
         const float base = m_baseFov.load(std::memory_order_relaxed);
         const float current = m_currentFov.load(std::memory_order_relaxed);
-        if (base > 0.1f) {
+        if (base > 0.1f && current > 0.0f) {
             // Sensitivity scales with the current zoom ratio (Flarial formula).
             const float zoomRatio = current / base; // < 1 while zoomed
             float multiplier =
                 1.0f - (1.0f - zoomRatio) * s.lowSensitivityStrength;
             multiplier = std::max(0.01f, std::min(1.0f, multiplier));
+            // That blend saturates at (1 - strength) = 0.25, which is fine up
+            // to 80x but would turn the same as 80x at 10000x. Past 80x the
+            // extended range eases the multiplier towards the magnification
+            // itself (angular-constant look), blended over one octave so the
+            // 80x crossing does not step.
+            const float r80 = 1.0f / kNormalMaxZoom;
+            if (s.extendedZoom && zoomRatio < r80) {
+                const float t = std::min(
+                    1.0f, std::max(0.0f, std::log(r80 / zoomRatio) / 0.693147f));
+                multiplier = multiplier * (1.0f - t) + zoomRatio * t;
+            }
             dx *= multiplier;
             dy *= multiplier;
         }
@@ -715,30 +902,67 @@ void ZoomMod::setZoomActive(bool active) {
     const bool was = m_zoomOn.load(std::memory_order_relaxed);
     if (active == was) return;
     if (active) {
-        // The configured value is the zoom MAGNIFICATION (1x-80x): the FOV is
-        // baseFov / level. "Save Zoom Level" remembers the last adjusted
-        // level; with scroll disabled the level is always the configured one.
+        // The configured value is the zoom MAGNIFICATION (1x-80x, or up to
+        // 10000x with the extended switch): the FOV is baseFov / level. "Save
+        // Zoom Level" remembers the last adjusted level; with scroll disabled
+        // the level is always the configured one.
+        const ZoomSettings s = settings();
         const float base = m_baseFov.load(std::memory_order_relaxed);
         float level = m_zoomLevel.load(std::memory_order_relaxed);
-        if (!settings().saveZoomLevel || !settings().useScroll) {
-            level = settings().defaultZoomLevel;
+        if (!s.saveZoomLevel || !s.useScroll) {
+            level = s.extendedZoom ? s.extendedZoomLevel : s.defaultZoomLevel;
         }
-        level = std::clamp(level, 1.0f, 80.0f);
+        level = std::clamp(level, 1.0f, maxZoomLevel());
         m_zoomLevel.store(level, std::memory_order_relaxed);
         const float target = clampZoomFov(base / level);
         m_zoomFov.store(target, std::memory_order_relaxed);
-        if (settings().disableAnim) {
+        if (s.disableAnim) {
             m_currentFov.store(target, std::memory_order_relaxed);
         }
     } else {
         m_animFinished.store(false, std::memory_order_relaxed);
         m_smoothDx = 0.0f;
         m_smoothDy = 0.0f;
+        // "Save Zoom Level": 悬浮按钮拖出来的等级也要落盘。
+        // 之前 m_zoomLevel 只在内存里，重进游戏又回到 config.json 的默认值 ——
+        // 开关开着却"没记住"。只在松开缩放时写一次，避免每帧写文件。
+        if (settings().saveZoomLevel) {
+            const float level = m_zoomLevel.load(std::memory_order_relaxed);
+            if (std::fabs(level - m_cfg.s.defaultZoomLevel) > 0.01f) {
+                m_cfg.s.defaultZoomLevel = level;
+                saveConfig();
+            }
+        }
     }
     m_zoomOn.store(active, std::memory_order_relaxed);
+    m_fovHapticAccum = 0.0f;
+    m_fovHapticLevel = 0.0f;
+    m_snapIndex = -1;
+    m_animTickUntilMs = nowMs() + 700; // longer than any easing run
+    {
+        // Start from the TARGET, not the camera: the animation has not moved
+        // yet on activation, so currentFov still equals the base FOV and the
+        // first drag event would snap the saved level straight back to 1x.
+        m_dragFov = clampZoomFov(m_zoomFov.load(std::memory_order_relaxed));
+        m_dragLevel = m_zoomLevel.load(std::memory_order_relaxed);
+    }
+    {
+        // Start the ratchet from where the camera actually is, so the engage
+        // animation counts the whole travel towards the target.
+        const float base = m_baseFov.load(std::memory_order_relaxed);
+        const float curFov = m_currentFov.load(std::memory_order_relaxed);
+        m_fovHapticLevel =
+            (base > 1.0f && curFov > 0.1f) ? base / curFov : 0.0f;
+    }
     m_lastIndicatorFactor.store(-1.0f, std::memory_order_relaxed);
     updateIndicator();
     updateCinematicBars();
+
+    // Zoom-in sound (optional). Every activation path (hold press, toggle tap,
+    // keybind) funnels through here, so this is the only place it is played.
+    if (active && settings().soundOn) {
+        feedback::playZoomInSound(settings().soundVolume);
+    }
 
     // Full HUD hide while zoomed: the game's F1 toggles the whole HUD, the
     // same trick the launcher's built-in "Toggle HUD" mod uses. F1 is a
@@ -754,20 +978,69 @@ void ZoomMod::adjustZoomByFov(float deltaFov) {
     setZoomFov(m_zoomFov.load(std::memory_order_relaxed) + deltaFov);
 }
 
+float ZoomMod::snapLevel(float level) const {
+    if (!settings().snapZoom) return level;
+    const float step = 1.0f + settings().hapticStepPercent / 100.0f;
+    if (!(step > 1.001f)) return level;
+    const float stop = std::pow(
+        step, std::round(std::log(level) / std::log(step)));
+    const float strength =
+        std::clamp(settings().snapStrength / 100.0f, 0.0f, 1.0f);
+    if (strength <= 0.0f) return level;
+    // Pull towards the stop in log space: 100% lands on it, 50% halves the
+    // distance, 0% is continuous. Anything but 100% keeps the motion smooth
+    // instead of parking.
+    const float blended =
+        std::log(level) + (std::log(stop) - std::log(level)) * strength;
+    return std::clamp(std::exp(blended), 1.0f, maxZoomLevel());
+}
+
+int ZoomMod::snapIndex(float level) const {
+    const float step = 1.0f + settings().hapticStepPercent / 100.0f;
+    if (!(step > 1.001f) || !(level > 0.0f)) return 0;
+    return static_cast<int>(std::lround(std::log(level) / std::log(step)));
+}
+
 void ZoomMod::setZoomFov(float fov) {
-    const float clamped = clampZoomFov(fov);
-    m_zoomFov.store(clamped, std::memory_order_relaxed);
+    float clamped = clampZoomFov(fov);
     const float base = m_baseFov.load(std::memory_order_relaxed);
-    if (base > 0.1f && clamped > 0.1f) {
-        m_zoomLevel.store(std::clamp(base / clamped, 1.0f, 80.0f),
-                          std::memory_order_relaxed);
+    // The old guard was `clamped > 0.1f`, which is also the old absolute FOV
+    // floor. The extended range goes below it (10000x of a 70 deg base is
+    // 0.007 deg), so the level has to be derived down to the real floor.
+    if (base > 0.1f && clamped > 0.0f) {
+        float level = std::clamp(base / clamped, 1.0f, maxZoomLevel());
+        if (settings().snapZoom) {
+            // Detents: the level only takes values of (1+step)^k, so a detent
+            // change is exactly one step - and exactly one haptic pulse.
+            level = snapLevel(level);
+            // Park the FOV on the detent too, otherwise the leftover delta
+            // keeps flipping between the two neighbouring stops.
+            clamped = clampZoomFov(base / level);
+        }
+        m_zoomLevel.store(level, std::memory_order_relaxed);
     }
+    m_zoomFov.store(clamped, std::memory_order_relaxed);
     updateIndicator();
+}
+
+void ZoomMod::setZoomLevel(float level) {
+    const float lvl = std::clamp(level, 1.0f, maxZoomLevel());
+    const float base = m_baseFov.load(std::memory_order_relaxed);
+    if (base > 0.1f) {
+        // Never exactly 0: the world projection divides by tan(fov/2).
+        m_zoomFov.store(clampZoomFov(base / lvl), std::memory_order_relaxed);
+    }
+    m_zoomLevel.store(lvl, std::memory_order_relaxed);
+    updateIndicator();
+}
+
+float ZoomMod::maxZoomLevel() const {
+    return settings().extendedZoom ? kExtendedMaxZoom : kNormalMaxZoom;
 }
 
 float ZoomMod::clampZoomFov(float fov) const {
     const float base = m_baseFov.load(std::memory_order_relaxed);
-    const float lower = std::max(0.1f, base / 80.0f); // 80x max magnification
+    const float lower = std::max(kMinFov, base / maxZoomLevel());
     const float upper = std::max(1.0f, base);          // 1x (no zoom out)
     return std::max(lower, std::min(upper, fov));
 }
@@ -1308,11 +1581,33 @@ bool ZoomMod::touchCallbackFn(const pl::input::TouchEvent &event) {
     return ZoomMod::instance().onTouch(event);
 }
 
+void ZoomMod::resetTouchState() {
+    // A consumed DOWN must not leave a stale "button finger" behind when the
+    // module is switched off or unloaded mid-gesture.
+    for (size_t i = 0; i < m_pointers.size(); ++i) {
+        m_pointers[i] = Pointer{};
+        m_stripPointerIds[i] = false;
+        m_buttonLastY[i] = NAN;
+        m_buttonDownY[i] = NAN;
+        m_buttonDraggedFlags[i] = false;
+    }
+}
+
 bool ZoomMod::onTouch(const pl::input::TouchEvent &event) {
     if (!m_modEnabled.load(std::memory_order_relaxed)) return false;
     if (event.pointerId < 0 ||
         event.pointerId >= static_cast<int>(m_pointers.size())) {
         return false;
+    }
+
+    // A button finger's strip flag survives its own UP event (see the UP case)
+    // and is cleared here, before the next event is processed: by now the
+    // game's touch hook has already seen the UP with the flag still set.
+    if (m_stripClearPending) {
+        m_stripClearPending = false;
+        for (size_t i = 0; i < m_stripPointerIds.size(); ++i) {
+            if (!m_pointers[i].active) m_stripPointerIds[i] = false;
+        }
     }
 
     Pointer &p = m_pointers[event.pointerId];
@@ -1343,14 +1638,20 @@ bool ZoomMod::onTouch(const pl::input::TouchEvent &event) {
                     const size_t si = static_cast<size_t>(event.pointerId);
                     m_stripPointerIds[si] = true;
                     m_buttonDownY[si] = event.y;
-                    m_buttonLastY[si] = NAN;
+                    m_buttonLastY[si] = event.y;
                     m_buttonDraggedFlags[si] = false;
+                    m_hapticAccum = 0.0f; // fresh gesture, fresh ratchet
                     if (m_cfg.zoomMode == 0) {
                         // Hold mode: pressing the button zooms immediately.
                         setZoomActive(true);
                     }
-                    // Never consume: the game-touch hook removes the button
-                    // finger from the game's input stream and tracks its slide.
+                    // NEVER consume the DOWN. Android only starts a gesture
+                    // for a view tree that received the DOWN: consuming it
+                    // makes every later event of that gesture (including the
+                    // second finger's POINTER_DOWN) undeliverable, so the
+                    // camera finger stops working. The button finger is hidden
+                    // from the game inside the touch-struct hook instead.
+                    return false;
                 }
             }
             return false;
@@ -1380,29 +1681,45 @@ bool ZoomMod::onTouch(const pl::input::TouchEvent &event) {
                     if (!otherButtonFinger) setZoomActive(false);
                 } else {
                     // Toggle mode: a quick, non-dragged tap toggles. The drag
-                    // flag is tracked in the game-touch hook (which sees the
-                    // actual button-finger position).
+                    // flag is set from the button finger's own MOVE events.
                     const long long elapsed = nowMs() - p.downTimeMs;
                     if (!m_buttonDraggedFlags[si] && elapsed < kTapTimeoutMs) {
                         toggleZoom();
                     }
                 }
                 p.isButton = false;
-                m_stripPointerIds[si] = false;
+                // Keep the strip flag for this event: the launcher callback runs
+                // BEFORE the game's touch hook, so clearing it here would let
+                // the game receive the button finger's UP - a lone UP at the
+                // button position reads as a tap. It is cleared at the top of
+                // the next onTouch().
+                m_stripClearPending = true;
                 m_buttonLastY[si] = NAN;
                 m_buttonDownY[si] = NAN;
                 m_buttonDraggedFlags[si] = false;
             }
-            // Never consume: keep the game's pointer tracking consistent.
+            // Never consume the release either: see the DOWN case. The game's
+            // view must keep receiving this gesture for the camera finger.
             return false;
         }
         case ACTION_MOVE: {
             if (!p.active) return false;
-            // Never consume MOVE events. Camera look is handled by the game
-            // (which sees only the screen fingers after the game-touch hook
-            // strips the button finger); zoom adjustment is tracked in that
-            // hook from the button finger's position. Keep the touch-maxima
-            // estimate fresh.
+            if (!p.isButton) return false;
+
+            const size_t si = static_cast<size_t>(event.pointerId);
+            // Drag detection (toggle mode: tap vs slide).
+            if (!std::isnan(m_buttonDownY[si]) &&
+                std::fabs(event.y - m_buttonDownY[si]) > kDragSlop) {
+                m_buttonDraggedFlags[si] = true;
+            }
+            // Slide-to-adjust, driven by the button finger's own MOVE events
+            // (the launcher delivers one callback per pointer on ACTION_MOVE).
+            adjustZoomByDrag(event.y - m_buttonLastY[si]);
+            m_buttonLastY[si] = event.y;
+
+            // Always let the event through: the camera finger may be in it.
+            // The button finger is removed from the converted touch struct by
+            // stripButtonFingerFromGameEvent().
             return false;
         }
         default:
@@ -1422,6 +1739,8 @@ void ZoomMod::registerModMenu() {
     char buf[32];
     std::snprintf(buf, sizeof(buf), "%.2f", s.defaultZoomLevel);
     const std::string defaultZoomLevel(buf);
+    std::snprintf(buf, sizeof(buf), "%.0f", s.extendedZoomLevel);
+    const std::string extendedZoomLevel(buf);
     std::snprintf(buf, sizeof(buf), "%.2f", s.sensitivity);
     const std::string zoomSensitivity(buf);
     std::snprintf(buf, sizeof(buf), "%.2f", s.animSpeed);
@@ -1436,100 +1755,142 @@ void ZoomMod::registerModMenu() {
     const std::string smoothness(buf);
     std::snprintf(buf, sizeof(buf), "%.2f", s.cinematicBarHeight);
     const std::string cinematicBarHeight(buf);
+    std::snprintf(buf, sizeof(buf), "%.2f", s.soundVolume);
+    const std::string soundVolume(buf);
+    std::snprintf(buf, sizeof(buf), "%.1f", s.hapticStepPercent);
+    const std::string hapticStepPercent(buf);
     char hex[16];
     std::snprintf(hex, sizeof(hex), "#%08X",
                   static_cast<unsigned>(s.cinematicBarColor));
-    const bool ok = pl::modmenu::ModuleBuilder(kModuleId, T("Zoom", "缩放"))
-        .description(
+    pl::modmenu::ModuleBuilder b(kModuleId, T("Zoom", "缩放"));
+    b.description(
             T("Flarial-style zoom: hold the on-screen button to zoom and slide "
                "up/down to adjust the level (or tap to toggle); smooth ease-out "
                "animation, low sensitivity, hidden hand, cinematic camera.",
                "Flarial 风格缩放：按住屏幕上的按钮缩放并上下滑动调整倍率（或点击切换）；"
-               "平滑缓出动画、低灵敏度、隐藏手部、电影镜头。"))
-        .defaultEnabled(true)
-        .hideInHudEditor()
-        .config("zoomMode", T("Zoom Mode", "缩放模式"), pl::modmenu::ConfigType::Radio,
-                std::to_string(c.zoomMode), T("Hold,Toggle", "按住,点击切换"))
-        .config("defaultZoomLevel", T("Default Zoom Level", "默认缩放等级"),
+               "平滑缓出动画、低灵敏度、隐藏手部、电影镜头。"));
+    b.defaultEnabled(true);
+    b.hideInHudEditor();
+    b.config("zoomMode", T("Zoom Mode", "缩放模式"), pl::modmenu::ConfigType::Radio,
+                std::to_string(c.zoomMode), T("Hold,Toggle", "按住,点击切换"));
+    b.config("defaultZoomLevel", T("Default Zoom Level", "默认缩放等级"),
                 pl::modmenu::ConfigType::SliderFloat,
-                defaultZoomLevel, "1", "80")
-        .config("useScroll", T("Use Scroll / Drag", "允许滑动/拖动"),
-                pl::modmenu::ConfigType::Toggle, s.useScroll ? "true" : "false")
-        .config("buttonBgSize", T("Button Background Size", "按钮背景大小"),
-                pl::modmenu::ConfigType::SliderInt,
-                std::to_string(c.buttonBgSize), "48", "480")
-        .config("buttonIconSize", T("Button Icon Size", "按钮图标大小"),
-                pl::modmenu::ConfigType::SliderInt,
-                std::to_string(c.buttonIconSize), "24", "480")
-        .config("buttonX", T("Button X (0=left, 1000=right)", "按钮 X（0=最左，1000=最右）"),
-                pl::modmenu::ConfigType::SliderInt,
-                std::to_string(c.buttonX), "0", "1000")
-        .config("buttonY", T("Button Y (0=top, 1000=bottom)", "按钮 Y（0=最上，1000=最下）"),
-                pl::modmenu::ConfigType::SliderInt,
-                std::to_string(c.buttonY), "0", "1000")
-        .config("buttonIconOpacity", T("Button Icon Opacity", "按钮图标不透明度"),
+                defaultZoomLevel, "1", "80");
+    b.config("extendedZoom",
+                T("Extended Zoom (up to 10000x)", "拓展倍率（最高 10000x）"),
+                pl::modmenu::ConfigType::Toggle,
+                s.extendedZoom ? "true" : "false");
+    b.config("extendedZoomLevel",
+                T("Extended Start Level (1x-10000x)", "拓展起始倍率（1x-10000x）"),
                 pl::modmenu::ConfigType::SliderFloat,
-                buttonIconOpacity, "0.0", "1.0")
-        .config("buttonBgOpacity", T("Button Background Opacity", "按钮背景不透明度"),
+                extendedZoomLevel, "1", "10000", "extendedZoom");
+    b.config("useScroll", T("Use Scroll / Drag", "允许滑动/拖动"),
+                pl::modmenu::ConfigType::Toggle, s.useScroll ? "true" : "false");
+    b.config("buttonBgSize", T("Button Background Size", "按钮背景大小"),
+                pl::modmenu::ConfigType::SliderInt,
+                std::to_string(c.buttonBgSize), "48", "480");
+    b.config("buttonIconSize", T("Button Icon Size", "按钮图标大小"),
+                pl::modmenu::ConfigType::SliderInt,
+                std::to_string(c.buttonIconSize), "24", "480");
+    b.config("buttonX", T("Button X (0=left, 1000=right)", "按钮 X（0=最左，1000=最右）"),
+                pl::modmenu::ConfigType::SliderInt,
+                std::to_string(c.buttonX), "0", "1000");
+    b.config("buttonY", T("Button Y (0=top, 1000=bottom)", "按钮 Y（0=最上，1000=最下）"),
+                pl::modmenu::ConfigType::SliderInt,
+                std::to_string(c.buttonY), "0", "1000");
+    b.config("buttonIconOpacity", T("Button Icon Opacity", "按钮图标不透明度"),
                 pl::modmenu::ConfigType::SliderFloat,
-                buttonBgOpacity, "0.0", "1.0")
-        .config("keybind", T("Keybind", "按键绑定"), pl::modmenu::ConfigType::Keybind,
-                c.keybind.empty() ? "0" : c.keybind)
-        .config("cinematicCamera", T("Cinematic Camera", "电影镜头"),
-                pl::modmenu::ConfigType::Toggle, s.cinematicMode ? "true" : "false")
-        .config("smoothing", T("Smoothing", "转向平滑"), pl::modmenu::ConfigType::Toggle,
-                s.smoothing ? "true" : "false", "", "", "cinematicCamera")
-        .config("smoothness", T("Smoothness", "平滑强度"),
+                buttonIconOpacity, "0.0", "1.0");
+    b.config("buttonBgOpacity", T("Button Background Opacity", "按钮背景不透明度"),
                 pl::modmenu::ConfigType::SliderFloat,
-                smoothness, "1.0", "10.0", "cinematicCamera")
-        .config("cinematicBars", T("Cinematic Bars", "上下黑边"),
+                buttonBgOpacity, "0.0", "1.0");
+    b.config("keybind", T("Keybind", "按键绑定"), pl::modmenu::ConfigType::Keybind,
+                c.keybind.empty() ? "0" : c.keybind);
+    b.config("cinematicCamera", T("Cinematic Camera", "电影镜头"),
+                pl::modmenu::ConfigType::Toggle, s.cinematicMode ? "true" : "false");
+    b.config("smoothing", T("Smoothing", "转向平滑"), pl::modmenu::ConfigType::Toggle,
+                s.smoothing ? "true" : "false", "", "", "cinematicCamera");
+    b.config("smoothness", T("Smoothness", "平滑强度"),
+                pl::modmenu::ConfigType::SliderFloat,
+                smoothness, "1.0", "10.0", "cinematicCamera");
+    b.config("cinematicBars", T("Cinematic Bars", "上下黑边"),
                 pl::modmenu::ConfigType::Toggle, s.cinematicBars ? "true" : "false",
-                "", "", "cinematicCamera")
-        .config("cinematicBarHeight", T("Cinematic Bar Height", "黑边高度"),
+                "", "", "cinematicCamera");
+    b.config("cinematicBarHeight", T("Cinematic Bar Height", "黑边高度"),
                 pl::modmenu::ConfigType::SliderFloat,
-                cinematicBarHeight, "0.05", "0.50", "cinematicBars")
-        .config("cinematicBarColor", T("Cinematic Bar Color", "黑边颜色"),
-                pl::modmenu::ConfigType::Color, hex, "", "", "cinematicBars")
-        .config("showZoomLevel", T("Zoom Indicator", "倍率指示器"),
-                pl::modmenu::ConfigType::Toggle, s.showZoomLevel ? "true" : "false")
-        .config("lowSensitivity", T("Low Sensitivity", "低灵敏度"),
-                pl::modmenu::ConfigType::Toggle, s.lowSensitivity ? "true" : "false")
-        .config("lowSensitivityStrength", T("Low Sensitivity Strength", "低灵敏度强度"),
+                cinematicBarHeight, "0.05", "0.50", "cinematicBars");
+    b.config("cinematicBarColor", T("Cinematic Bar Color", "黑边颜色"),
+                pl::modmenu::ConfigType::Color, hex, "", "", "cinematicBars");
+    b.config("showZoomLevel", T("Zoom Indicator", "倍率指示器"),
+                pl::modmenu::ConfigType::Toggle, s.showZoomLevel ? "true" : "false");
+    b.config("lowSensitivity", T("Low Sensitivity", "低灵敏度"),
+                pl::modmenu::ConfigType::Toggle, s.lowSensitivity ? "true" : "false");
+    b.config("lowSensitivityStrength", T("Low Sensitivity Strength", "低灵敏度强度"),
                 pl::modmenu::ConfigType::SliderFloat,
-                lowSensitivityStrength, "0.0", "1.0", "lowSensitivity")
-        .config("animationSpeed", T("Animation Speed", "动画速度"),
+                lowSensitivityStrength, "0.0", "1.0", "lowSensitivity");
+    b.config("animationSpeed", T("Animation Speed", "动画速度"),
                 pl::modmenu::ConfigType::SliderFloat,
-                animationSpeed, "0.05", "2.0")
-        .config("saveZoomLevel", T("Save Zoom Level", "保存缩放等级"),
-                pl::modmenu::ConfigType::Toggle, s.saveZoomLevel ? "true" : "false")
-        .config("zoomSensitivity", T("Zoom Sensitivity", "缩放灵敏度"),
+                animationSpeed, "0.05", "2.0");
+    b.config("saveZoomLevel", T("Save Zoom Level", "保存缩放等级"),
+                pl::modmenu::ConfigType::Toggle, s.saveZoomLevel ? "true" : "false");
+    b.config("zoomSensitivity", T("Zoom Sensitivity", "缩放灵敏度"),
                 pl::modmenu::ConfigType::SliderFloat,
-                zoomSensitivity, "1", "30")
-        .config("alwaysAnimate", T("Always Animate", "始终平滑动画"),
-                pl::modmenu::ConfigType::Toggle, s.alwaysAnimate ? "true" : "false")
-        .config("hideHand", T("Hide Hand", "隐藏手部"),
-                pl::modmenu::ConfigType::Toggle, s.hideHand ? "true" : "false")
-        .config("hideHud", T("Hide HUD While Zoomed", "缩放时隐藏HUD"),
-                pl::modmenu::ConfigType::Toggle, s.hideHud ? "true" : "false")
-        .config("disableAnimation", T("Disable Animation", "禁用动画"),
-                pl::modmenu::ConfigType::Toggle, s.disableAnim ? "true" : "false")
-        .config("showZoomButton", T("Show Zoom Button", "显示缩放按钮"),
-                pl::modmenu::ConfigType::Toggle, c.showZoomButton ? "true" : "false")
-        .onToggle([](std::string_view moduleId, bool enabled) {
-            (void)moduleId;
-            ZoomMod::instance().onModuleToggle(enabled);
-        })
-        .onConfigChanged([](std::string_view moduleId, std::string_view key,
-                            std::string_view value) {
-            (void)moduleId;
-            ZoomMod::instance().onConfigChanged(key, value);
-        })
-        .onKeybind([](std::string_view moduleId, std::string_view key,
-                      bool isDown) {
-            (void)moduleId;
-            ZoomMod::instance().onKeybind(key, isDown);
-        })
-        .registerModule();
+                zoomSensitivity, "1", "30");
+    b.config("alwaysAnimate", T("Always Animate", "始终平滑动画"),
+                pl::modmenu::ConfigType::Toggle, s.alwaysAnimate ? "true" : "false");
+    b.config("hideHand", T("Hide Hand", "隐藏手部"),
+                pl::modmenu::ConfigType::Toggle, s.hideHand ? "true" : "false");
+    b.config("hideHud", T("Hide HUD While Zoomed", "缩放时隐藏HUD"),
+                pl::modmenu::ConfigType::Toggle, s.hideHud ? "true" : "false");
+    b.config("zoomSound", T("Zoom Sound", "缩放音效"),
+                pl::modmenu::ConfigType::Toggle, s.soundOn ? "true" : "false");
+    b.config("zoomSoundVolume", T("Sound Volume", "音效音量"),
+                pl::modmenu::ConfigType::SliderFloat, soundVolume, "0.0", "1.0",
+                "zoomSound");
+    b.config("slideHaptics", T("Slide Vibration", "滑动震动"),
+                pl::modmenu::ConfigType::Toggle,
+                s.slideHaptics ? "true" : "false");
+    b.config("hapticStepPercent",
+                T("Vibration Step (% of zoom)", "震动步进（倍率 %）"),
+                pl::modmenu::ConfigType::SliderFloat, hapticStepPercent, "1",
+                "50", "slideHaptics");
+    // Presets and custom strengths share one radio: that makes them mutually
+    // exclusive by construction. The launcher only hosts depends_on children
+    // under a boolean toggle, so two separate controls could never hide each
+    // other.
+    b.config("snapZoom", T("Zoom Detents (one step per zoom step)",
+                           "倍率吸附（按震动步进分档）"),
+             pl::modmenu::ConfigType::Toggle,
+             s.snapZoom ? "true" : "false", "", "", "slideHaptics");
+    b.config("snapStrength", T("Detent Strength (%)", "吸附强度（%）"),
+             pl::modmenu::ConfigType::SliderInt,
+             std::to_string(s.snapStrength), "0", "100", "snapZoom");
+    b.config("hapticEffect", T("Vibration Feel", "震动效果"),
+             pl::modmenu::ConfigType::Radio,
+             std::to_string(s.hapticEffect),
+             T("Light,Medium,Heavy,Tick,Click,Thud,Pop,Heavy Click",
+               "轻,中,重,Tick,Click,Thud,Pop,重击"),
+             "", "slideHaptics");
+    // Amplitude only reaches the motor in the three custom slots; the OEM
+    // presets carry their own envelope (docs/18).
+    b.config("hapticAmplitude", T("Vibration Amplitude (Light/Medium/Heavy only)",
+                                  "震动振幅（仅轻/中/重生效）"),
+             pl::modmenu::ConfigType::SliderInt,
+             std::to_string(s.hapticAmplitude), "1", "255", "slideHaptics");
+    b.onToggle([](std::string_view moduleId, bool enabled) {
+        (void)moduleId;
+        ZoomMod::instance().onModuleToggle(enabled);
+    });
+    b.onConfigChanged([](std::string_view moduleId, std::string_view key,
+                         std::string_view value) {
+        (void)moduleId;
+        ZoomMod::instance().onConfigChanged(key, value);
+    });
+    b.onKeybind([](std::string_view moduleId, std::string_view key, bool isDown) {
+        (void)moduleId;
+        ZoomMod::instance().onKeybind(key, isDown);
+    });
+    const bool ok = b.registerModule();
 
     if (m_self) {
         m_self->getLogger().info("Mod menu module registered: {}", ok);
@@ -1557,11 +1918,44 @@ void ZoomMod::onModuleToggle(bool enabled) {
 void ZoomMod::onConfigChanged(std::string_view key, std::string_view value) {
     const std::string k(key);
     const std::string v(value);
+
     {
         if (k == "zoomMode") {
             m_cfg.zoomMode = std::atoi(v.c_str());
         } else if (k == "defaultZoomLevel") {
-            m_cfg.s.defaultZoomLevel = std::strtof(v.c_str(), nullptr);
+            float lvl = std::strtof(v.c_str(), nullptr);
+            if (!(lvl >= 1.0f)) lvl = 1.0f;
+            if (lvl > kExtendedMaxZoom) lvl = kExtendedMaxZoom;
+            m_cfg.s.defaultZoomLevel = lvl;
+        } else if (k == "extendedZoom") {
+            const bool on = (v == "true" || v == "1");
+            m_cfg.s.extendedZoom = on;
+            m_dragLevel = 0.0f;
+            // Turning the unlock off must clamp immediately: the render thread
+            // reads the new snapshot on the next frame, and a level of e.g.
+            // 3000x would otherwise stay on screen with a 80x ceiling.
+            const float cap = on ? kExtendedMaxZoom : kNormalMaxZoom;
+            const float level = m_zoomLevel.load(std::memory_order_relaxed);
+            if (level > cap) {
+                setZoomLevel(cap);
+            } else if (on && level <= kNormalMaxZoom) {
+                // Unlocking while still on the normal ladder jumps to the
+                // configured extended start, otherwise the switch would look
+                // like it did nothing.
+                const float start = std::clamp(m_cfg.s.extendedZoomLevel,
+                                               1.0f, kExtendedMaxZoom);
+                if (start > level) setZoomLevel(start);
+            }
+        } else if (k == "extendedZoomLevel") {
+            float lvl = std::strtof(v.c_str(), nullptr);
+            if (!(lvl >= 1.0f)) lvl = 1.0f;
+            if (lvl > kExtendedMaxZoom) lvl = kExtendedMaxZoom;
+            m_cfg.s.extendedZoomLevel = lvl;
+            if (m_cfg.s.extendedZoom) {
+                // Live preview while zoomed; also becomes the remembered level
+                // for the next activation.
+                setZoomLevel(lvl);
+            }
         } else if (k == "useScroll") {
             m_cfg.s.useScroll = (v == "true" || v == "1");
         } else if (k == "zoomSensitivity") {
@@ -1612,6 +2006,54 @@ void ZoomMod::onConfigChanged(std::string_view key, std::string_view value) {
             refreshOverlay();
         } else if (k == "hideHud") {
             m_cfg.s.hideHud = (v == "true" || v == "1");
+        } else if (k == "zoomSound") {
+            m_cfg.s.soundOn = (v == "true" || v == "1");
+        } else if (k == "zoomSoundVolume") {
+            float vol = std::strtof(v.c_str(), nullptr);
+            if (!(vol >= 0.0f)) vol = 0.0f;
+            if (vol > 1.0f) vol = 1.0f;
+            m_cfg.s.soundVolume = vol;
+        } else if (k == "slideHaptics") {
+            m_cfg.s.slideHaptics = (v == "true" || v == "1");
+        } else if (k == "snapZoom") {
+            m_cfg.s.snapZoom = (v == "true" || v == "1");
+            m_hapticAccum = 0.0f;
+        } else if (k == "snapStrength") {
+            int n = std::atoi(v.c_str());
+            if (n < 0) n = 0;
+            if (n > 100) n = 100;
+            m_cfg.s.snapStrength = n;
+        } else if (k == "hapticStepPercent") {
+            float p = std::strtof(v.c_str(), nullptr);
+            if (!(p >= 1.0f)) p = 1.0f;
+            if (p > 50.0f) p = 50.0f;
+            m_cfg.s.hapticStepPercent = p;
+            m_hapticAccum = 0.0f; // a new step size starts a clean ratchet
+        } else if (k == "hapticStrength") {
+            // 0 = light (8-12 ms bucket), 1 = medium (13-49), 2 = heavy (>=50).
+            const int n = std::atoi(v.c_str());
+            m_cfg.s.hapticDurationMs = n <= 0 ? 10 : (n == 1 ? 25 : 55);
+        } else if (k == "hapticDurationMs") {
+            int n = std::atoi(v.c_str());
+            if (n < 1) n = 1;
+            if (n > 500) n = 500;
+            m_cfg.s.hapticDurationMs = n;
+        } else if (k == "hapticAmplitude") {
+            int n = std::atoi(v.c_str());
+            if (n < 1) n = 1;
+            if (n > 255) n = 255;
+            m_cfg.s.hapticAmplitude = n;
+        } else if (k == "hapticEffect") {
+            int n = std::atoi(v.c_str());
+            if (n < 0) n = 0;
+            if (n > 7) n = 7;
+            m_cfg.s.hapticEffect = n;
+            // Keep the stored duration in step with the custom slots so the
+            // JSON always describes what is actually played.
+            if (n <= 2) {
+                m_cfg.s.hapticDurationMs = n == 0 ? 10 : (n == 1 ? 25 : 55);
+            }
+            m_hapticAccum = 0.0f;
         } else if (k == "keybind") {
             m_cfg.keybind = v;
         } else if (k == "showZoomButton") {
@@ -1656,6 +2098,7 @@ void ZoomMod::onConfigChanged(std::string_view key, std::string_view value) {
     m_buttonX.store(m_cfg.buttonX, std::memory_order_relaxed);
     m_buttonY.store(m_cfg.buttonY, std::memory_order_relaxed);
     saveConfig();
+
 }
 
 void ZoomMod::onKeybind(std::string_view key, bool isDown) {
@@ -1687,7 +2130,7 @@ void ZoomMod::updateIndicator() {
     const float current = m_currentFov.load(std::memory_order_relaxed);
     const float base = m_baseFov.load(std::memory_order_relaxed);
     const float factor =
-        std::round(base / std::max(1.0f, current) * 10.0f) / 10.0f;
+        std::round(base / std::max(0.0001f, current) * 10.0f) / 10.0f;
     if (m_overlayVisible.load(std::memory_order_relaxed) &&
         m_zoomVisual.load(std::memory_order_relaxed) == zoomed &&
         std::fabs(factor -
@@ -1916,15 +2359,22 @@ void ZoomMod::submitOverlay() {
         const float chipY = bottomY - 180.0f;
 
         char buf[24];
-        std::snprintf(buf, sizeof(buf), "x%.1f",
-                      m_baseFov.load(std::memory_order_relaxed) /
-                          std::max(1.0f, m_currentFov.load(std::memory_order_relaxed)));
+        const float shownLevel =
+            m_baseFov.load(std::memory_order_relaxed) /
+            std::max(0.0001f, m_currentFov.load(std::memory_order_relaxed));
+        // One decimal is noise at three digits and overflows the chip at five,
+        // so the extended range prints whole numbers.
+        if (shownLevel >= 1000.0f) {
+            std::snprintf(buf, sizeof(buf), "x%.0f", shownLevel);
+        } else {
+            std::snprintf(buf, sizeof(buf), "x%.1f", shownLevel);
+        }
 
         pl::modmenu::DrawCommand bg = {};
         bg.type = pl::modmenu::DrawCommandType::RectFilled;
-        bg.x = centerX - 52.0f;
+        bg.x = centerX - 62.0f;
         bg.y = chipY - 18.0f;
-        bg.w = 104.0f;
+        bg.w = 124.0f;
         bg.h = 34.0f;
         bg.x3 = 8.0f;
         // Light gray-white semi-transparent scrim: clearly visible on a pure
@@ -1939,9 +2389,9 @@ void ZoomMod::submitOverlay() {
         // text centered inside this box, so the baseline lands in the middle
         // of the chip instead of sitting on its bottom edge (the old w=-2
         // mode used the y as the text BASELINE, which pushed the text up).
-        txt.x = centerX - 52.0f;
+        txt.x = centerX - 62.0f;
         txt.y = chipY - 18.0f;
-        txt.w = 104.0f;
+        txt.w = 124.0f;
         txt.h = 34.0f;
         txt.size = 22.0f;
         txt.color = 0xFF151515u; // dark text for the light chip background

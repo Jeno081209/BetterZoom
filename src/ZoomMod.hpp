@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 Jeno081209
+
 #pragma once
 
 /**
@@ -14,18 +17,23 @@
  *  - Low look sensitivity, hidden first-person hand, cinematic camera
  *    (turn smoothing + letterbox bars), zoom-level indicator, keybind.
  *
- * Touch design (Flarial way):
+ * Touch design (2.6.0):
  *  The zoom button is DRAWN by this mod inside the game view and hit-tested
- *  through pl::input. A consumed button-finger would still leak into the game
- *  through later multi-touch MotionEvents (Android events carry ALL active
- *  pointers), which makes the game bind camera-look to the stationary button
- *  finger. To prevent that, this mod also hooks the game's own touch bridge
- *  `GameActivityMotionEvent_fromJava` (exported by libminecraftpe.so) and
- *  REMOVES the button finger from the motion event struct before the game's
- *  input system processes it. The game therefore only ever sees the camera
- *  finger, so looking works regardless of touch order — exactly like Flarial
- *  Client, which hooks the same bridge (GameActivityMotionEventfromJavaCallback
- *  / RawTouchSnapshot).
+ *  through pl::input.
+ *
+ *  Two layers keep that finger away from the game:
+ *   1. The button finger's DOWN/UP (and its MOVE while it is the only finger)
+ *      is CONSUMED in the launcher touch callback, so the game never receives
+ *      the press. This is what fixes the touch bleed: in touch-control mode a
+ *      finger the game receives over the world starts its "hold to break"
+ *      timer and mines the block behind the button. Consuming is version
+ *      independent - it involves no game address at all.
+ *   2. When a second finger is down (camera look) the MOVE event must reach the
+ *      game, and Android events carry ALL active pointers. So this mod also
+ *      hooks the game's touch bridge `GameActivityMotionEvent_fromJava`
+ *      (exported by libminecraftpe.so) and REMOVES the button finger from the
+ *      motion event struct before the game's input system processes it. The
+ *      game therefore only ever sees the camera finger.
  */
 
 #include <atomic>
@@ -41,6 +49,7 @@
 #include <pl/ModMenu.hpp>
 #include <pl/memory/Hook.hpp>
 
+#include "Feedback.hpp"
 #include "ZoomConfig.hpp"
 
 namespace betterzoom {
@@ -76,6 +85,7 @@ public:
     void setZoomActive(bool active);
     void toggleZoom();
     void setZoomFov(float fov);
+    void setZoomLevel(float level);
     void adjustZoomByFov(float deltaFov);
 
 private:
@@ -110,12 +120,20 @@ private:
 
     // ---- input ----
     bool onTouch(const pl::input::TouchEvent &event);
+    void resetTouchState();
+    // One drag step from the button finger (positive dy = finger moved down).
+    // Runs on the UI thread from the launcher touch callback, so the button
+    // stays usable even when the game-touch bridge could not be installed.
+    void adjustZoomByDrag(float dy);
 
     // ---- helpers ----
     const ZoomSettings &settings() const {
         return m_settings.load(std::memory_order_relaxed);
     }
     float clampZoomFov(float fov) const;
+    // Ceiling for the current mode: 80x normally, 10000x with the manual
+    // extended-range switch on.
+    float maxZoomLevel() const;
     float easeAlpha();
     // Button center in screen pixels from the fraction config + screen size.
     void buttonCenter(float &cx, float &cy, float &half);
@@ -191,6 +209,39 @@ private:
     // from both the main thread and the dlopen detour thread).
     std::atomic<bool> m_hooksScheduled{false};
 
+    // Continuous drag target in FOV space. Snapping quantises the *result*, so
+    // the raw finger travel has to be accumulated somewhere or a slow drag
+    // (many sub-detent deltas) would never move at all.
+    float m_dragFov = 0.0f;
+    // Same idea for the extended range, accumulated in LEVEL space: at 10000x
+    // the remaining FOV headroom is a few thousandths of a degree, so FOV-space
+    // accumulation would saturate on the first event.
+    float m_dragLevel = 0.0f;
+    float snapLevel(float level) const;
+    int snapIndex(float level) const;
+
+    // Builds a pulse from the current settings (used by both the slide path and
+    // the zoom-in/out animation, so both feel identical).
+    feedback::HapticPulse makeHapticPulse(float level) const;
+    // Fires a pulse whenever the current FOV has changed by one relative step.
+    // Called from the render hook, so the engage/release animation ticks too,
+    // not just finger dragging.
+    void hapticTickForFovChange(float level);
+
+    // Accumulated relative magnification change since the last haptic pulse
+    // (game-touch hook thread only). One pulse per hapticStepPercent, so the
+    // tick density follows the zoom level instead of the clock.
+    float m_hapticAccum = 0.0f;
+
+    // Separate accumulator for the zoom animation (render thread).
+    float m_fovHapticAccum = 0.0f;
+    float m_fovHapticLevel = 0.0f;
+    // Animation ticks are only allowed inside this window after a zoom state
+    // change; otherwise the game's own FOV changes (sprinting, water, items)
+    // would be mistaken for zoom and buzz.
+    long long m_animTickUntilMs = 0;
+    int m_snapIndex = -1;
+
     // Touch tracking (UI thread only). The zoom button is drawn in the game
     // view and hit-tested here; the game-touch hook removes the button finger
     // from the game's own input stream so camera look always works.
@@ -204,8 +255,15 @@ private:
     // button finger(s)). Written by the touch callback (UI thread), read by
     // the game-touch hook (same UI thread).
     std::array<bool, 16> m_stripPointerIds{};
-    // Last known screen-Y of each button finger, tracked in the game-touch
-    // hook (which sees ALL pointers, unlike the single-pointer pl:: callback).
+    // Set when a button finger is released: its strip flag must stay set for
+    // its own UP event (the game's hook runs after the launcher callback) and
+    // is cleared at the start of the next event.
+    bool m_stripClearPending = false;
+    // True once the game-touch bridge is hooked. False means the button finger
+    // reaches the game and touch-control mining cannot be suppressed.
+    std::atomic<bool> m_touchBridgeActive{false};
+    // Last known screen-Y of each button finger, tracked from the launcher's
+    // per-pointer touch callback.
     std::array<float, 16> m_buttonLastY = []() {
         std::array<float, 16> a;
         a.fill(NAN);
