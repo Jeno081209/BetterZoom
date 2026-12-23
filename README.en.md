@@ -30,7 +30,7 @@ It does **not** depend on Flarial itself, nor on LeviLauncher's built-in Zoom.
 ## Installation
 
 1. Open LeviLauncher → Mod management → remove any old `BetterZoom` / `ZoomPlus` import.
-2. Import `BetterZoom.levipack` and enable it.
+2. Import `BetterZoom_v2.6.0.levipack` and enable it.
 3. **Turn off LeviLauncher's built-in Zoom mod** (the Zoom toggle in the mod list),
    otherwise both will write to the FOV and you get double zoom.
 4. Launch Minecraft from LeviLauncher (1.26.40.x). A magnifier button appears in-game.
@@ -171,7 +171,7 @@ Changes are written back to the mod's `config/config.json` and restored on the n
 ```bash
 # Requires clang-17/lld-17 and an Android NDK r28c sysroot (arm64)
 NDK_SYSROOT=/path/to/ndk/sysroot ./build.sh        # produces build/libbetterzoom.so
-python3 scripts/package_levipack.py --root .       # produces BetterZoom.levipack
+python3 scripts/package_levipack.py --root .       # produces BetterZoom_v2.6.0.levipack
 ```
 
 ### Dependencies

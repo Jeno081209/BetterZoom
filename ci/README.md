@@ -1,11 +1,12 @@
-# GitHub 云端构建
+# GitHub cloud build
 
-本仓库的 GitHub Actions 用 Android NDK r28c 在 Ubuntu runner 上构建，并在推送版本 tag 时发布 Release。
-`ci/prepare.sh` 会把仓库复制到 `.ci-ws/_work/<mod>`，并还原构建脚本期望的 `.tools` 工作区：
+`Build and Release` runs on GitHub Actions with Android NDK r28c.
 
-- preloader SDK（`LiteLDev/preloader-android`，Apache-2.0）与 launcher 的 `libpreloader-1.5.16.so` 链接桩；
-- `plui`（GPL-3.0，仅部分 mod 编译时使用）；
-- NDK r28c 的 aarch64 builtins/unwind 兼容目录。
+`ci/prepare.sh` creates a compatibility sysroot and `ci/ndk-env.sh` for the
+vendored NDK compiler. `ci/build.sh` runs `build.sh`, then
+`scripts/package_levipack.py` to produce `release/BetterZoom_v<version>.levipack`.
+Pushing a tag matching `BetterZoom*` or `v*` publishes a Release with the
+`.levipack`, source zip and `SHA256SUMS.txt`.
 
-Vendored 文件放在 `ci/vendor/`，仅用于构建，不改变 mod 源码。推送 `v*` tag 会触发
-`Build and Release` 工作流，Release 资产包含 `.levipack`、源码 zip 与 `SHA256SUMS.txt`。
+The repository vendors `lib/libpreloader-1.5.16.so` from LiteLDev LeviLaunchroid
+and the SDK headers from LiteLDev preloader-android; see `THIRD_PARTY_NOTICES.md`.

@@ -37,7 +37,7 @@
 ## 安装
 
 1. 打开 LeviLauncher → 模组管理 → 删除旧的 `BetterZoom` / `ZoomPlus` 导入。
-2. 导入 `BetterZoom.levipack` 并启用。
+2. 导入 `BetterZoom_v2.6.0.levipack` 并启用。
 3. **关闭 LeviLauncher 自带的 Zoom 模组**（“模组”列表里的 Zoom 开关），
    否则内置缩放与本模组会同时改写 FOV，出现双重缩放。
 4. 从 LeviLauncher 启动 Minecraft（1.26.40.x）。进入游戏后右下角出现放大镜按钮。
@@ -199,7 +199,7 @@ python3 tools/derive_pattern.py --lib OLD.so --addr 0xae31ec0 \
 ```bash
 # 需要 clang-17/lld-17 与 Android NDK r28c sysroot（arm64）
 NDK_SYSROOT=/path/to/ndk/sysroot ./build.sh        # 产出 build/libbetterzoom.so
-python3 scripts/package_levipack.py --root .       # 产出 BetterZoom.levipack
+python3 scripts/package_levipack.py --root .       # 产出 BetterZoom_v2.6.0.levipack
 ```
 
 ### 签名工具（tools/）

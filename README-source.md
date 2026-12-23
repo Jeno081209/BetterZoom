@@ -34,7 +34,7 @@ export NDK_SYSROOT=/path/to/ndk-sysroot
 source /path/to/workspace/.tools/tc/env.sh
 
 bash build.sh                    # build + self-check
-bash build.sh --pack             # also produce a .levipack
+python3 scripts/package_levipack.py --root . --out BetterZoom_v2.6.0.levipack
 ```
 
 The self-check refuses to finish if the mod exports anything but
